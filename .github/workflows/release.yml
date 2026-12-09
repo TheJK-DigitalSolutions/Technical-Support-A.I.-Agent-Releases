@@ -1,0 +1,161 @@
+name: Release payload
+run-name: Release payload ${{ inputs.version }}
+# Δημοσίευση έκδοσης. Εκκίνηση μόνο από τον ιδιοκτήτη.
+# Ασφάλεια (0.0.124): δύο ανεξάρτητα μηχανήματα. Το «build» τρέχει τον κώδικα του main ΧΩΡΙΣ κανένα κλειδί και μόνο με δικαίωμα ανάγνωσης.
+# Το «sign» δεν τρέχει ΠΟΤΕ κώδικα του main: υπογράφει και ελέγχει μόνο με τα εργαλεία του Releases (.github/release-tools).
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Αριθμός έκδοσης (π.χ. 0.0.124)'
+        required: true
+        type: string
+      commit:
+        description: 'Κωδικός αλλαγής: οι 7 πρώτοι χαρακτήρες της αλλαγής που εγκρίνεις'
+        required: true
+        type: string
+      keys_changed:
+        description: 'Άλλαξαν τα κλειδιά (Update_Keys.json); Τσέκαρέ το ΜΟΝΟ αν τα άλλαξες σκόπιμα'
+        required: false
+        type: boolean
+        default: false
+permissions:
+  contents: read
+concurrency: release-payload
+jobs:
+  build:
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    outputs:
+      tag: ${{ steps.check.outputs.tag }}
+      src_commit: ${{ steps.check.outputs.src_commit }}
+    steps:
+      - name: Check version, change code, no older version
+        id: check
+        shell: pwsh
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_COMMIT: ${{ inputs.commit }}
+          MAIN_READ_TOKEN: ${{ secrets.MAIN_READ_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $v = ([string]$env:INPUT_VERSION).Trim() -replace '^v', ''
+          if ($v -notmatch '^\d+\.\d+\.\d+$') { throw "Μη έγκυρη έκδοση (αναμένεται π.χ. 0.0.124)" }
+          $c = ([string]$env:INPUT_COMMIT).Trim().ToLowerInvariant()
+          if ($c -notmatch '^[0-9a-f]{7,40}$') { throw "Ο κωδικός αλλαγής πρέπει να είναι 7 χαρακτήρες (0-9, a-f)" }
+          $last = @(gh release list --repo $env:GITHUB_REPOSITORY --limit 50 --json tagName | ConvertFrom-Json | ForEach-Object { try { [version](([string]$_.tagName) -replace '^v', '') } catch { } } | Sort-Object -Descending | Select-Object -First 1)
+          if ($last.Count -and [version]$v -le $last[0]) { throw "Η έκδοση $v δεν είναι νεότερη από την τελευταία ($($last[0])): επιστροφή σε παλιότερη έκδοση δεν επιτρέπεται" }
+          $auth = [Convert]::ToBase64String([Text.Encoding]::ASCII.GetBytes("x-access-token:$($env:MAIN_READ_TOKEN)"))
+          git -c "http.extraheader=Authorization: Basic $auth" clone --quiet --branch main --depth 1 https://github.com/TheJK-DigitalSolutions/Technical-Support-A.I.-Agent.git src
+          if ($LASTEXITCODE -ne 0) { throw "Αποτυχία λήψης του main" }
+          git -C src remote remove origin
+          $sha = (git -C src rev-parse HEAD).Trim()
+          if (-not $sha.StartsWith($c)) { throw "Ο κωδικός αλλαγής δεν ταιριάζει: το main είναι τώρα στο $($sha.Substring(0,7)), εσύ έδωσες $c. Κάποιος άλλαξε το main ή ο κωδικός γράφτηκε λάθος: ΜΗΝ προχωρήσεις." }
+          $ver = ([IO.File]::ReadAllText('./src/VERSION')).Trim().TrimStart([char]0xFEFF)
+          if ($ver -ne $v) { throw "Το VERSION του main ($ver) δεν ταυτίζεται με την έκδοση που ζητήθηκε ($v)" }
+          git -C src -c user.name=release -c user.email=release@localhost tag "v$v" HEAD
+          if ($LASTEXITCODE -ne 0) { throw "Αποτυχία δημιουργίας τοπικού tag" }
+          "tag=v$v" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "src_commit=$sha" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host "Έκδοση v$v από το commit $sha"
+      - name: Build payload (integrity + checks) - no keys on this machine
+        shell: pwsh
+        env:
+          TAG: ${{ steps.check.outputs.tag }}
+        run: |
+          ./src/Tools/New-ReleasePackage.ps1 -Payload -RepoRoot ./src -Tag $env:TAG -OutDir ./out
+          if ($LASTEXITCODE -ne 0) { throw "Αποτυχία δημιουργίας payload" }
+      - name: Hand over the unsigned package
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: unsigned
+          path: out/
+          retention-days: 1
+          if-no-files-found: error
+  sign:
+    needs: build
+    runs-on: windows-latest
+    environment: release
+    permissions:
+      contents: write
+    steps:
+      - name: Get the signing tools of this repository (no code from main)
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $auth = [Convert]::ToBase64String([Text.Encoding]::ASCII.GetBytes("x-access-token:$($env:GH_TOKEN)"))
+          git -c "http.extraheader=Authorization: Basic $auth" clone --quiet --depth 1 "https://github.com/$($env:GITHUB_REPOSITORY).git" rel
+          if ($LASTEXITCODE -ne 0) { throw "Αποτυχία λήψης των εργαλείων" }
+          if ((git -C rel rev-parse HEAD).Trim() -ne $env:GITHUB_SHA) { throw "Τα εργαλεία άλλαξαν μετά την εκκίνηση της έκδοσης· ξανατρέξε την" }
+      - name: Receive the unsigned package
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: unsigned
+          path: out
+      - name: Keys gate (Update_Keys.json) - read as data only
+        shell: pwsh
+        env:
+          SRC_COMMIT: ${{ needs.build.outputs.src_commit }}
+          KEYS_CHANGED: ${{ inputs.keys_changed }}
+          MAIN_READ_TOKEN: ${{ secrets.MAIN_READ_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $auth = [Convert]::ToBase64String([Text.Encoding]::ASCII.GetBytes("x-access-token:$($env:MAIN_READ_TOKEN)"))
+          git -c "http.extraheader=Authorization: Basic $auth" clone --quiet --no-checkout --depth 1 --branch main https://github.com/TheJK-DigitalSolutions/Technical-Support-A.I.-Agent.git keysrc
+          if ($LASTEXITCODE -ne 0) { throw "Αποτυχία λήψης του main" }
+          if ((git -C keysrc rev-parse HEAD).Trim() -ne $env:SRC_COMMIT) { throw "Το main άλλαξε όσο έτρεχε η έκδοση· ΜΗΝ προχωρήσεις." }
+          # ταυτότητα του αρχείου όπως το κρατά το git (ανεξάρτητη από αλλαγές γραμμών στα Windows)
+          $ks = (git -C keysrc rev-parse "HEAD:Update_Keys.json").Trim()
+          if ($LASTEXITCODE -ne 0 -or $ks -notmatch '^[0-9a-f]{40}$') { throw "Δεν βρέθηκε το Update_Keys.json" }
+          git -C keysrc checkout HEAD -- Update_Keys.json
+          Copy-Item ./keysrc/Update_Keys.json ./keys.json
+          # προηγούμενη έγκριση: από τις σημειώσεις της τελευταίας έκδοσης (keys=...), αλλιώς η αρχική τιμή της 0.0.124
+          $prev = '03e6ca69cf54899cba4e1898a176a24823379ade'
+          $lt = @(gh release list --repo $env:GITHUB_REPOSITORY --limit 1 --json tagName | ConvertFrom-Json)
+          if ($lt.Count) { $nb = [string](gh release view $lt[0].tagName --repo $env:GITHUB_REPOSITORY --json body --jq .body); if ($nb -match 'keys=([0-9a-f]{40})') { $prev = $Matches[1] } }
+          if ($ks -ne $prev -and $env:KEYS_CHANGED -ne 'true') { throw "Το Update_Keys.json ΑΛΛΑΞΕ από την προηγούμενη έκδοση και δεν τσέκαρες «Άλλαξαν τα κλειδιά». Αν δεν τα άλλαξες σκόπιμα, ΜΗΝ προχωρήσεις: μπορεί να είναι παραβίαση." }
+          if ($ks -eq $prev -and $env:KEYS_CHANGED -eq 'true') { Write-Host "Σημείωση: τσέκαρες «Άλλαξαν τα κλειδιά» αλλά δεν άλλαξαν· συνεχίζω." }
+          "KEYS_SHA=$ks" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+      - name: Sign with the tools of this repository and verify
+        shell: pwsh
+        env:
+          APP_SIGNING_KEY: ${{ secrets.APP_SIGNING_KEY }}
+          TAG: ${{ needs.build.outputs.tag }}
+        run: |
+          $v = $env:TAG -replace '^v', ''
+          ./rel/.github/release-tools/Verify-Release.ps1 -Dir ./out -KeysPath ./keys.json -Version $v -SkipSignature
+          ./rel/.github/release-tools/Sign-Manifest.ps1 -ManifestPath ./out/manifest.json -KeyEnvVar APP_SIGNING_KEY
+          Remove-Item Env:APP_SIGNING_KEY -ErrorAction SilentlyContinue
+          ./rel/.github/release-tools/Verify-Release.ps1 -Dir ./out -KeysPath ./keys.json -Version $v
+      - name: Install files package (only with the emergency key) - from main or carried from the previous release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          New-Item -ItemType Directory -Path ./inst -Force | Out-Null
+          $names = @(git -C keysrc ls-tree --name-only HEAD InstallBundle/ 2>$null)
+          if ($names -contains 'InstallBundle/install-manifest.json' -and $names -contains 'InstallBundle/install-manifest.json.sig') {
+            git -C keysrc checkout HEAD -- InstallBundle
+            Copy-Item ./keysrc/InstallBundle/* ./inst/
+            Write-Host "Πακέτο αρχείων εγκατάστασης από το main"
+          } else {
+            $lt = @(gh release list --repo $env:GITHUB_REPOSITORY --limit 1 --json tagName | ConvertFrom-Json)
+            if ($lt.Count) { gh release download $lt[0].tagName --repo $env:GITHUB_REPOSITORY --pattern 'install-*' --dir ./inst 2>$null }
+          }
+          $files = @(Get-ChildItem ./inst -File)
+          if ($files.Count -eq 0) { Write-Host "Κανένα πακέτο αρχείων εγκατάστασης"; exit 0 }
+          ./rel/.github/release-tools/Verify-Release.ps1 -Dir ./inst -KeysPath ./keys.json -Install -AllowedKids @('a2')
+      - name: Publish release and keep the last 3
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.build.outputs.tag }}
+        run: |
+          $man = Get-Content ./out/manifest.json -Raw | ConvertFrom-Json
+          $extra = @(Get-ChildItem ./inst -File -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName })
+          gh release create $env:TAG ./out/manifest.json ./out/manifest.json.sig "./out/payload-$($man.version).zip" @extra --repo $env:GITHUB_REPOSITORY --title $env:TAG --notes "Payload $($man.version) | keys=$($env:KEYS_SHA)" --latest
+          if ($LASTEXITCODE -ne 0) { throw "Αποτυχία δημοσίευσης" }
+          $all = @(gh release list --repo $env:GITHUB_REPOSITORY --limit 50 --json tagName,createdAt | ConvertFrom-Json | Sort-Object createdAt -Descending)
+          foreach ($old in @($all | Select-Object -Skip 3)) { gh release delete $old.tagName --repo $env:GITHUB_REPOSITORY --yes --cleanup-tag }
