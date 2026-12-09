@@ -59,6 +59,20 @@ jobs:
           "tag=v$v" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           "src_commit=$sha" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           Write-Host "Έκδοση v$v από το commit $sha"
+      - name: Windows PowerShell 5.1 check (the version customers run) - result only in this public log
+        shell: powershell
+        run: |
+          $bad = 0
+          Get-ChildItem -LiteralPath ./src -Recurse -Filter *.ps1 | ForEach-Object {
+            $e = $null; [void][System.Management.Automation.Language.Parser]::ParseFile($_.FullName, [ref]$null, [ref]$e)
+            if ($e) { $bad++ }
+          }
+          if ($bad) { Write-Host "PowerShell 5.1: $bad files do not parse - the release does not go out"; exit 1 }
+          $out = @(& powershell.exe -NoProfile -ExecutionPolicy Bypass -File ./src/Tools/Test-AgentIntegrity.ps1 -Path ./src 2>&1)
+          $code = $LASTEXITCODE
+          $fails = @($out | Where-Object { ([string]$_) -match '^FAIL' }).Count
+          Write-Host "PowerShell 5.1 integrity: exit $code, $fails FAIL"
+          if ($code -ne 0 -or $fails -gt 0) { Write-Host 'The release does not go out'; exit 1 }
       - name: Build payload (integrity + checks) - no keys on this machine
         shell: pwsh
         env:
