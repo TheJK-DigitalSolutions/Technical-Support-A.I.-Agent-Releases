@@ -64,7 +64,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          $allowed = @('TheJK-DigitalSolutions@users.noreply.github.com', 'knowledge-bot@users.noreply.github.com', '41898282+github-actions[bot]@users.noreply.github.com', 'noreply@github.com')
+          $allowed = @(([IO.File]::ReadAllText('./src/Infra/allowed_authors.json').TrimStart([char]0xFEFF) | ConvertFrom-Json).authors | ForEach-Object { [string]$_.email })
+          if ($allowed.Count -eq 0) { throw 'Λείπει η κοινή λίστα αποδεκτών συγγραφέων (Infra/allowed_authors.json)' }
           $bad = @(); $seen = @{}
           foreach ($r in @('TheJK-DigitalSolutions/Technical-Support-A.I.-Agent-Releases', 'TheJK-DigitalSolutions/Technical-Support-A.I.-Agent-Updates')) {
             $refs = @(gh api "repos/$r/branches?per_page=100" --jq '.[].commit.sha') + @(gh api "repos/$r/tags?per_page=100" --jq '.[].commit.sha')
