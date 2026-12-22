@@ -59,6 +59,32 @@ jobs:
           "tag=v$v" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           "src_commit=$sha" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           Write-Host "Έκδοση v$v από το commit $sha"
+      - name: Public repositories - only the owner and our bots as authors
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $allowed = @('TheJK-DigitalSolutions@users.noreply.github.com', 'knowledge-bot@users.noreply.github.com', '41898282+github-actions[bot]@users.noreply.github.com', 'noreply@github.com')
+          $bad = @(); $seen = @{}
+          foreach ($r in @('TheJK-DigitalSolutions/Technical-Support-A.I.-Agent-Releases', 'TheJK-DigitalSolutions/Technical-Support-A.I.-Agent-Updates')) {
+            $refs = @(gh api "repos/$r/branches?per_page=100" --jq '.[].commit.sha') + @(gh api "repos/$r/tags?per_page=100" --jq '.[].commit.sha')
+            if ($LASTEXITCODE -ne 0) { throw "Δεν διαβάστηκε το $r" }
+            foreach ($ref in @($refs | Where-Object { $_ } | Select-Object -Unique)) {
+              foreach ($page in 1..30) {
+                $cs = @(gh api "repos/$r/commits?sha=$ref&per_page=100&page=$page" | ConvertFrom-Json)
+                if ($LASTEXITCODE -ne 0) { throw "Δεν διαβάστηκε το ιστορικό του $r" }
+                if ($cs.Count -eq 0) { break }
+                foreach ($c in $cs) {
+                  if ($seen.ContainsKey($c.sha)) { continue }; $seen[$c.sha] = 1
+                  $ok = ($allowed -contains [string]$c.commit.author.email) -and ($allowed -contains [string]$c.commit.committer.email) -and ([string]$c.commit.message -notmatch '(?im)^\s*co-authored-by:')
+                  if (-not $ok) { $bad += "$r $($c.sha.Substring(0,7))" }
+                }
+                if ($cs.Count -lt 100) { break }
+              }
+            }
+          }
+          if ($bad.Count) { throw ("Δημόσια repos: αλλαγές με ξένο συγγραφέα ή γραμμή συν-συγγραφέα (καμία έκδοση μέχρι να καθαριστούν): " + ($bad -join ', ')) }
+          Write-Host "Δημόσια repos: μόνο ο κάτοχος και τα δικά μας bots ($($seen.Count) αλλαγές)"
       - name: Windows PowerShell 5.1 check (the version customers run) - result only in this public log
         shell: powershell
         run: |
